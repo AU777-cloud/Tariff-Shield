@@ -1,407 +1,362 @@
-import csv
 import io
-import os
-from typing import List, Optional
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse
-from pydantic import BaseModel
+import csv
+import numpy as np
 from scipy.optimize import linprog
+from fastapi import FastAPI, Request, UploadFile, File, Form
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel
+from typing import List, Optional
 
-app = FastAPI(title="TariffShield Enterprise Optimization Engine", version="2.0.0")
+app = FastAPI(title="Tariff-Ultra | Autonomous Supply-Chain Optimizer")
 
-# =====================================================================
-# DATA MODELS
-# =====================================================================
-class SupplierNode(BaseModel):
-    id: str
-    name: str
-    country: str
-    unit_cost_usd: float
-    base_tariff_pct: float
-    max_monthly_capacity: int
-    lead_time_days: float
-    corridor: str  # e.g., "SUEZ", "PACIFIC", "NEARSHORE_RAIL"
-
-class SimulationRequest(BaseModel):
-    monthly_demand_units: int = 10000
-    extra_tariff_country: Optional[str] = None
-    extra_tariff_pct: float = 0.0
-    blocked_corridor: Optional[str] = None
-    lead_time_penalty_usd_per_day: float = 0.45
-    suppliers: List[SupplierNode]
-
-# Default Enterprise Dataset (Replaceable via UI or CSV Upload)
 DEFAULT_SUPPLIERS = [
-    SupplierNode(
-        id="SUP-CN", name="Shenzhen Precision Mfg", country="China",
-        unit_cost_usd=18.50, base_tariff_pct=7.5, max_monthly_capacity=12000,
-        lead_time_days=22.0, corridor="SUEZ"
-    ),
-    SupplierNode(
-        id="SUP-VN", name="Hai Phong Electronics", country="Vietnam",
-        unit_cost_usd=20.20, base_tariff_pct=2.5, max_monthly_capacity=7500,
-        lead_time_days=24.0, corridor="PACIFIC"
-    ),
-    SupplierNode(
-        id="SUP-IN", name="Chennai Industrial Hub", country="India",
-        unit_cost_usd=19.80, base_tariff_pct=3.0, max_monthly_capacity=6500,
-        lead_time_days=26.0, corridor="SUEZ"
-    ),
-    SupplierNode(
-        id="SUP-MX", name="Monterrey Nearshore", country="Mexico",
-        unit_cost_usd=22.90, base_tariff_pct=0.0, max_monthly_capacity=6000,
-        lead_time_days=5.0, corridor="NEARSHORE_RAIL"
-    ),
+    {"name": "Shenzhen Electronics (China)", "country": "China", "unit_cost": 42.0, "base_tariff": 5.0, "lead_days": 18, "capacity": 12000},
+    {"name": "Hai Phong Components (Vietnam)", "country": "Vietnam", "unit_cost": 46.5, "base_tariff": 0.0, "lead_days": 14, "capacity": 8500},
+    {"name": "Chennai Precision Mfg (India)", "country": "India", "unit_cost": 48.0, "base_tariff": 0.0, "lead_days": 10, "capacity": 7500},
+    {"name": "Monterrey Industrial (Mexico)", "country": "Mexico", "unit_cost": 52.0, "base_tariff": 0.0, "lead_days": 6, "capacity": 6000},
 ]
 
-# =====================================================================
-# LINEAR PROGRAMMING LANDED-COST & ROUTING OPTIMIZER
-# =====================================================================
-def solve_optimal_allocation(req: SimulationRequest):
-    suppliers = req.suppliers
+
+class Supplier(BaseModel):
+    name: str
+    country: str
+    unit_cost: float
+    base_tariff: float
+    lead_days: int
+    capacity: int
+
+
+class OptimizeRequest(BaseModel):
+    demand: int = 15000
+    shock_country: str = "China"
+    shock_tariff: float = 35.0
+    max_share_pct: float = 60.0
+    speed_weight: float = 0.2
+    suppliers: Optional[List[Supplier]] = None
+
+
+def run_optimization(req: OptimizeRequest):
+    suppliers = [s.model_dump() for s in req.suppliers] if req.suppliers else [dict(s) for s in DEFAULT_SUPPLIERS]
     n = len(suppliers)
-    if n == 0:
-        raise HTTPException(status_code=400, detail="At least one supplier is required.")
+    demand = max(1, req.demand)
 
-    c_objective = []
-    bounds = []
-    effective_details = []
-
+    # Calculate effective landed cost per unit after tariff shock
+    landed_costs = []
     for s in suppliers:
-        # Check if corridor is blocked
-        is_blocked = (req.blocked_corridor and s.corridor.upper() == req.blocked_corridor.upper())
-        applied_tariff = s.base_tariff_pct
-        if req.extra_tariff_country and s.country.lower() == req.extra_tariff_country.lower():
-            applied_tariff += req.extra_tariff_pct
+        extra_tariff = req.shock_tariff if s["country"].lower() == req.shock_country.lower() else 0.0
+        total_tariff_pct = s["base_tariff"] + extra_tariff
+        effective_cost = s["unit_cost"] * (1.0 + total_tariff_pct / 100.0)
+        s["total_tariff_pct"] = round(total_tariff_pct, 2)
+        s["effective_unit_cost"] = round(effective_cost, 2)
+        landed_costs.append(effective_cost)
 
-        landed_unit_cost = s.unit_cost_usd * (1.0 + applied_tariff / 100.0)
-        risk_adjusted_cost = landed_unit_cost + (s.lead_time_days * req.lead_time_penalty_usd_per_day)
+    # Baseline ("Do Nothing") cost: greedily buy from cheapest pre-shock suppliers
+    pre_shock_sorted = sorted(
+        suppliers,
+        key=lambda x: x["unit_cost"] * (1.0 + x["base_tariff"] / 100.0)
+    )
+    rem_baseline = demand
+    baseline_cost_after_shock = 0.0
+    for s in pre_shock_sorted:
+        take = min(rem_baseline, s["capacity"])
+        baseline_cost_after_shock += take * s["effective_unit_cost"]
+        rem_baseline -= take
 
-        c_objective.append(risk_adjusted_cost)
-        bounds.append((0, 0 if is_blocked else s.max_monthly_capacity))
-        effective_details.append({
-            "supplier": s,
-            "is_blocked": is_blocked,
-            "applied_tariff_pct": round(applied_tariff, 2),
-            "landed_unit_cost": round(landed_unit_cost, 2)
-        })
+    # Multi-objective weights: blend normalized landed cost and lead-time penalty
+    max_cost = max(landed_costs) or 1.0
+    max_days = max(s["lead_days"] for s in suppliers) or 1.0
+    w_speed = min(max(req.speed_weight, 0.0), 1.0)
+    w_cost = 1.0 - w_speed
 
-    # Constraint: sum(allocated_units) == monthly_demand_units
+    c = [
+        w_cost * (s["effective_unit_cost"] / max_cost) + w_speed * (s["lead_days"] / max_days)
+        for s in suppliers
+    ]
+
+    # Equality constraint: sum(x_i) == demand
     A_eq = [[1.0] * n]
-    b_eq = [float(req.monthly_demand_units)]
+    b_eq = [float(demand)]
 
-    res = linprog(c=c_objective, A_eq=A_eq, b_eq=b_eq, bounds=bounds, method="highs")
+    # Single-supplier diversification cap (e.g., max 60% of total demand per supplier)
+    cap_ratio = min(max(req.max_share_pct, 10.0), 100.0) / 100.0
+    max_per_supplier = demand * cap_ratio
+    bounds = [(0, min(s["capacity"], max_per_supplier)) for s in suppliers]
+
+    res = linprog(c, A_eq=A_eq, b_eq=b_eq, bounds=bounds, method="highs")
+
+    # Fallback if diversification cap is too tight for available capacity
+    relaxed_cap = False
+    if not res.success:
+        relaxed_cap = True
+        bounds = [(0, s["capacity"]) for s in suppliers]
+        res = linprog(c, A_eq=A_eq, b_eq=b_eq, bounds=bounds, method="highs")
 
     if not res.success:
-        total_avail = sum(b[1] for b in bounds)
         return {
-            "feasible": False,
-            "error": f"Infeasible demand ({req.monthly_demand_units:,} units) vs available unblocked capacity ({int(total_avail):,} units). Add backup capacity or reduce demand.",
-            "allocations": [],
-            "summary": None
+            "success": False,
+            "error": "Total supplier capacity is lower than required demand. Reduce demand or increase supplier capacities."
         }
 
     allocations = []
-    total_landed_spend = 0.0
-    total_tariff_paid = 0.0
-    weighted_lead_time = 0.0
+    optimized_total_cost = 0.0
+    weighted_lead_days = 0.0
 
-    # Calculate naive single-source baseline (buying 100% from lowest base-cost supplier)
-    cheapest_base = min(effective_details, key=lambda x: x["supplier"].unit_cost_usd)
-    naive_unit_cost = cheapest_base["landed_unit_cost"]
-    naive_total_spend = naive_unit_cost * req.monthly_demand_units
-
-    for idx, units in enumerate(res.x):
-        info = effective_details[idx]
-        s = info["supplier"]
-        u_round = round(float(units), 1)
-        share_pct = round((u_round / req.monthly_demand_units) * 100.0, 1)
-        spend = u_round * info["landed_unit_cost"]
-        tariff_usd = u_round * s.unit_cost_usd * (info["applied_tariff_pct"] / 100.0)
-
-        total_landed_spend += spend
-        total_tariff_paid += tariff_usd
-        weighted_lead_time += (u_round / req.monthly_demand_units) * s.lead_time_days
-
-        status = "BLOCKED" if info["is_blocked"] else ("ACTIVE" if u_round > 0 else "STANDBY")
+    for idx, s in enumerate(suppliers):
+        units = int(round(res.x[idx]))
+        spend = units * s["effective_unit_cost"]
+        optimized_total_cost += spend
+        weighted_lead_days += units * s["lead_days"]
         allocations.append({
-            "id": s.id,
-            "name": s.name,
-            "country": s.country,
-            "corridor": s.corridor,
-            "status": status,
-            "allocated_units": int(round(u_round)),
-            "share_pct": share_pct,
-            "applied_tariff_pct": info["applied_tariff_pct"],
-            "landed_unit_cost": info["landed_unit_cost"],
-            "total_spend_usd": round(spend, 2),
-            "lead_time_days": s.lead_time_days
+            "name": s["name"],
+            "country": s["country"],
+            "units": units,
+            "share_pct": round((units / demand) * 100.0, 1),
+            "effective_unit_cost": s["effective_unit_cost"],
+            "total_tariff_pct": s["total_tariff_pct"],
+            "lead_days": s["lead_days"],
+            "capacity": s["capacity"],
+            "spend": round(spend, 2),
         })
 
-    monthly_savings = max(0.0, naive_total_spend - total_landed_spend)
-    blended_tariff_pct = (total_tariff_paid / max(1.0, total_landed_spend - total_tariff_paid)) * 100.0
+    savings = max(0.0, baseline_cost_after_shock - optimized_total_cost)
+    savings_pct = (savings / baseline_cost_after_shock * 100.0) if baseline_cost_after_shock > 0 else 0.0
+    avg_lead_days = round(weighted_lead_days / demand, 1)
 
     return {
-        "feasible": True,
+        "success": True,
+        "demand": demand,
+        "baseline_cost": round(baseline_cost_after_shock, 2),
+        "optimized_cost": round(optimized_total_cost, 2),
+        "savings": round(savings, 2),
+        "savings_pct": round(savings_pct, 1),
+        "avg_lead_days": avg_lead_days,
+        "relaxed_cap": relaxed_cap,
         "allocations": allocations,
-        "summary": {
-            "total_landed_spend_usd": round(total_landed_spend, 2),
-            "monthly_savings_vs_naive_usd": round(monthly_savings, 2),
-            "annualized_savings_usd": round(monthly_savings * 12.0, 2),
-            "blended_tariff_pct": round(blended_tariff_pct, 2),
-            "avg_lead_time_days": round(weighted_lead_time, 1),
-            "naive_baseline_spend_usd": round(naive_total_spend, 2)
-        }
     }
 
-# =====================================================================
-# API ENDPOINTS
-# =====================================================================
-@app.get("/api/defaults")
-async def get_defaults():
-    return {"suppliers": [s.model_dump() for s in DEFAULT_SUPPLIERS]}
 
 @app.post("/api/optimize")
-async def run_optimization(req: SimulationRequest):
-    return solve_optimal_allocation(req)
+async def api_optimize(req: OptimizeRequest):
+    return JSONResponse(run_optimization(req))
+
 
 @app.post("/api/upload-csv")
-async def upload_suppliers_csv(file: UploadFile = File(...)):
-    content = await file.read()
-    text = content.decode("utf-8-sig")
-    reader = csv.DictReader(io.StringIO(text))
+async def upload_csv(file: UploadFile = File(...)):
+    content = (await file.read()).decode("utf-8-sig")
+    reader = csv.DictReader(io.StringIO(content))
     parsed = []
-    try:
-        for idx, row in enumerate(reader):
-            parsed.append(SupplierNode(
-                id=row.get("id") or f"SUP-{idx+1}",
-                name=row["name"].strip(),
-                country=row["country"].strip(),
-                unit_cost_usd=float(row["unit_cost_usd"]),
-                base_tariff_pct=float(row.get("base_tariff_pct", 0.0)),
-                max_monthly_capacity=int(row["max_monthly_capacity"]),
-                lead_time_days=float(row.get("lead_time_days", 14.0)),
-                corridor=row.get("corridor", "PACIFIC").strip().upper()
-            ))
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid CSV format: {exc}")
-    return {"suppliers": [s.model_dump() for s in parsed]}
+    for row in reader:
+        parsed.append({
+            "name": row.get("name") or row.get("Supplier") or "Custom Supplier",
+            "country": row.get("country") or row.get("Country") or "Unknown",
+            "unit_cost": float(row.get("unit_cost") or row.get("UnitCost") or 50.0),
+            "base_tariff": float(row.get("base_tariff") or row.get("Tariff") or 0.0),
+            "lead_days": int(float(row.get("lead_days") or row.get("LeadDays") or 12)),
+            "capacity": int(float(row.get("capacity") or row.get("Capacity") or 10000)),
+        })
+    return JSONResponse({"suppliers": parsed})
 
-@app.get("/")
-async def web_app():
-    return HTMLResponse(content="""<!DOCTYPE html>
+
+@app.get("/", response_class=HTMLResponse)
+async def index(request: Request):
+    return """<!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>TariffShield Enterprise // Supply Chain Optimization Platform</title>
-    <style>
-        * { box-sizing: border-box; margin: 0; padding: 0; }
-        body { background: #070b14; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; padding: 24px; }
-        .top { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #1e293b; padding-bottom: 14px; margin-bottom: 20px; flex-wrap: wrap; gap: 10px; }
-        .pill { background: #065f46; color: #a7f3d0; font-size: 11px; font-weight: 700; padding: 5px 12px; border-radius: 999px; }
-        .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 20px; }
-        @media (max-width: 900px) { .kpis { grid-template-columns: repeat(2, 1fr); } .grid { grid-template-columns: 1fr !important; } }
-        .kpi { background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; padding: 16px; }
-        .kpi-lbl { font-size: 11px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; }
-        .kpi-num { font-size: 24px; font-weight: 700; margin-top: 6px; }
-        .grid { display: grid; grid-template-columns: 360px 1fr; gap: 18px; }
-        .panel { background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; padding: 18px; }
-        .ptitle { font-size: 13px; font-weight: 700; text-transform: uppercase; color: #cbd5e1; margin-bottom: 14px; }
-        label { display: block; font-size: 12px; color: #94a3b8; margin-bottom: 5px; margin-top: 12px; }
-        input, select { width: 100%; padding: 9px 10px; background: #070b14; border: 1px solid #334155; border-radius: 6px; color: #f8fafc; font-size: 13px; }
-        button { width: 100%; padding: 11px; margin-top: 14px; border: none; border-radius: 6px; font-weight: 700; font-size: 13px; cursor: pointer; background: #0284c7; color: #fff; }
-        button:hover { background: #0369a1; }
-        .btn-sec { background: #1e293b; border: 1px solid #334155; color: #e2e8f0; margin-top: 8px; }
-        table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
-        th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #1e293b; }
-        th { color: #64748b; font-size: 11px; text-transform: uppercase; }
-        .st { padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 700; }
-        .st-ACTIVE { background: #064e3b; color: #34d399; }
-        .st-STANDBY { background: #1e293b; color: #94a3b8; }
-        .st-BLOCKED { background: #450a0a; color: #fca5a5; }
-        .bar-bg { width: 100%; height: 8px; background: #1e293b; border-radius: 4px; overflow: hidden; margin-top: 4px; }
-        .bar-fill { height: 100%; background: #10b981; }
-        .err { background: #450a0a; border: 1px solid #ef4444; color: #fecaca; padding: 12px; border-radius: 6px; margin-bottom: 14px; display: none; font-size: 13px; }
-    </style>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tariff-Ultra | Supply-Chain Rerouting Engine</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #111827;
+      --border: #1f2937;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #10b981;
+      --accent-dark: #059669;
+      --danger: #ef4444;
+      --blue: #3b82f6;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding: 24px; }
+    .container { max-width: 1120px; margin: 0 auto; }
+    header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 24px; }
+    h1 { margin: 0; font-size: 1.75rem; display: flex; align-items: center; gap: 10px; }
+    .badge { background: rgba(16,185,129,0.15); color: var(--accent); border: 1px solid rgba(16,185,129,0.4); font-size: 0.75rem; padding: 3px 10px; border-radius: 999px; }
+    .subtitle { color: var(--muted); margin: 4px 0 0; font-size: 0.95rem; }
+    .grid { display: grid; grid-template-columns: 360px 1fr; gap: 20px; }
+    @media (max-width: 860px) { .grid { grid-template-columns: 1fr; } }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; }
+    .card h2 { margin: 0 0 14px; font-size: 1.05rem; color: #e5e7eb; }
+    label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 5px; margin-top: 12px; }
+    input, select { width: 100%; padding: 9px 12px; border-radius: 8px; border: 1px solid #374151; background: #0f172a; color: var(--text); font-size: 0.95rem; }
+    input[type="range"] { padding: 0; accent-color: var(--accent); }
+    .btn { width: 100%; margin-top: 18px; padding: 12px; border: none; border-radius: 8px; background: var(--accent); color: #052e16; font-weight: 700; font-size: 0.95rem; cursor: pointer; }
+    .btn:hover { background: var(--accent-dark); color: white; }
+    .btn-secondary { background: #1f2937; color: var(--text); margin-top: 10px; font-weight: 600; }
+    .btn-secondary:hover { background: #374151; }
+    .kpi-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 18px; }
+    @media (max-width: 600px) { .kpi-row { grid-template-columns: 1fr; } }
+    .kpi { background: #0f172a; border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .kpi-label { font-size: 0.78rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-value { font-size: 1.45rem; font-weight: 800; margin-top: 4px; }
+    .green { color: var(--accent); }
+    .red { color: var(--danger); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; margin-top: 10px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; }
+    .bar-wrap { background: #1f2937; border-radius: 999px; height: 10px; width: 100%; overflow: hidden; margin-top: 4px; }
+    .bar-fill { background: var(--accent); height: 100%; transition: width 0.35s ease; }
+    .note { font-size: 0.82rem; color: var(--muted); margin-top: 12px; line-height: 1.45; }
+  </style>
 </head>
 <body>
-    <div class="top">
-        <div>
-            <h2 style="font-size: 19px;">TARIFFSHIELD ENTERPRISE // LANDED-COST & ROUTING SOLVER</h2>
-            <p style="font-size: 12px; color: #64748b;">Linear Programming Supply Optimizer (HiGHS Solver) • Custom BOM CSV Ingestion</p>
-        </div>
-        <span class="pill">PRODUCTION ENGINE v2.0</span>
-    </div>
-
-    <div id="err-box" class="err"></div>
-
-    <div class="kpis">
-        <div class="kpi">
-            <div class="kpi-lbl">Annualized Margin Saved</div>
-            <div id="k-annual" class="kpi-num" style="color: #34d399;">$0</div>
-        </div>
-        <div class="kpi">
-            <div class="kpi-lbl">Optimized Monthly Spend</div>
-            <div id="k-spend" class="kpi-num" style="color: #38bdf8;">$0</div>
-        </div>
-        <div class="kpi">
-            <div class="kpi-lbl">Blended Tariff Exposure</div>
-            <div id="k-tariff" class="kpi-num" style="color: #fbbf24;">0.0%</div>
-        </div>
-        <div class="kpi">
-            <div class="kpi-lbl">Weighted Lead Time</div>
-            <div id="k-lead" class="kpi-num" style="color: #a855f7;">0.0 days</div>
-        </div>
-    </div>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Tariff-Ultra <span class="badge">SciPy Linear Programming Engine</span></h1>
+        <p class="subtitle">Real-time landed-cost optimizer, tariff shock simulator & supplier diversification engine</p>
+      </div>
+    </header>
 
     <div class="grid">
-        <div class="panel">
-            <div class="ptitle">Scenario & Shock Parameters</div>
+      <div class="card">
+        <h2>1. Shock & Policy Controls</h2>
+        <label>Total Order Demand (Units)</label>
+        <input type="number" id="demand" value="15000" min="100" step="500" />
 
-            <label>Monthly Order Demand (Units)</label>
-            <input type="number" id="demand" value="10000" min="100" step="500">
+        <label>Target Country for Tariff Shock</label>
+        <select id="shock_country">
+          <option value="China" selected>China</option>
+          <option value="Vietnam">Vietnam</option>
+          <option value="India">India</option>
+          <option value="Mexico">Mexico</option>
+        </select>
 
-            <label>Target Country for Sudden Tariff Shock</label>
-            <select id="shock-country">
-                <option value="">None (Baseline Tariffs)</option>
-                <option value="China" selected>China</option>
-                <option value="Vietnam">Vietnam</option>
-                <option value="India">India</option>
-                <option value="Mexico">Mexico</option>
-            </select>
+        <label>Additional Tariff Spike: <strong id="tariff_val">35%</strong></label>
+        <input type="range" id="shock_tariff" min="0" max="100" value="35" oninput="document.getElementById('tariff_val').innerText = this.value + '%'" />
 
-            <label>Additional Tariff Spike (%)</label>
-            <input type="number" id="shock-pct" value="35" min="0" max="200" step="5">
+        <label>Single-Supplier Risk Cap: <strong id="cap_val">60%</strong></label>
+        <input type="range" id="max_share_pct" min="30" max="100" value="60" oninput="document.getElementById('cap_val').innerText = this.value + '%'" />
 
-            <label>Blocked Transit Corridor</label>
-            <select id="blocked-corridor">
-                <option value="">None (All Lanes Open)</option>
-                <option value="SUEZ">Suez / Red Sea Maritime Lane</option>
-                <option value="PACIFIC">Trans-Pacific Shipping Lane</option>
-                <option value="NEARSHORE_RAIL">North America Rail Bridge</option>
-            </select>
+        <label>Priority Balance: <strong id="speed_val">80% Cost / 20% Speed</strong></label>
+        <input type="range" id="speed_weight" min="0" max="100" value="20" oninput="updateSpeedLabel(this.value)" />
 
-            <button onclick="runSolver()">Run Mathematical Optimization</button>
+        <button class="btn" onclick="runSolver()">Run Mathematical Optimization</button>
 
-            <label style="margin-top: 18px;">Import Custom Supplier CSV</label>
-            <input type="file" id="csv-file" accept=".csv" onchange="uploadCSV()">
-            <button class="btn-sec" onclick="downloadSampleCSV()">Download Sample Supplier CSV</button>
+        <label style="margin-top:16px;">Optional: Upload Custom Suppliers (.CSV)</label>
+        <input type="file" id="csv_file" accept=".csv" onchange="uploadCSV()" />
+        <p class="note">CSV columns: <code>name, country, unit_cost, base_tariff, lead_days, capacity</code></p>
+      </div>
+
+      <div class="card">
+        <h2>2. Savings & Optimal Order Allocation</h2>
+        <div class="kpi-row">
+          <div class="kpi">
+            <div class="kpi-label">Unoptimized Shock Cost</div>
+            <div class="kpi-value red" id="kpi_baseline">$0</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Tariff-Ultra Optimal Cost</div>
+            <div class="kpi-value" id="kpi_optimal">$0</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Net Tariff Savings</div>
+            <div class="kpi-value green" id="kpi_savings">$0 (0%)</div>
+          </div>
         </div>
 
-        <div class="panel">
-            <div class="ptitle">Optimal Supplier Allocation & Landed Cost Breakdown</div>
-            <div style="overflow-x: auto;">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Supplier</th>
-                            <th>Country / Lane</th>
-                            <th>Status</th>
-                            <th>Tariff</th>
-                            <th>Landed / Unit</th>
-                            <th>Optimal Volume</th>
-                            <th>Total Spend</th>
-                        </tr>
-                    </thead>
-                    <tbody id="alloc-body"></tbody>
-                </table>
-            </div>
-        </div>
+        <div id="status_msg" class="note" style="margin-bottom:10px;"></div>
+
+        <table>
+          <thead>
+            <tr>
+              <th>Supplier</th>
+              <th>Effective Cost</th>
+              <th>Lead Time</th>
+              <th>Allocated Units</th>
+              <th>Order Share</th>
+            </tr>
+          </thead>
+          <tbody id="results_body"></tbody>
+        </table>
+      </div>
     </div>
+  </div>
 
-    <script>
-        let suppliers = [];
+  <script>
+    let customSuppliers = null;
 
-        async function init() {
-            const res = await fetch('/api/defaults');
-            const data = await res.json();
-            suppliers = data.suppliers;
-            runSolver();
-        }
+    function updateSpeedLabel(val) {
+      const speed = parseInt(val, 10);
+      const cost = 100 - speed;
+      document.getElementById('speed_val').innerText = `${cost}% Cost / ${speed}% Speed`;
+    }
 
-        async function runSolver() {
-            const payload = {
-                monthly_demand_units: parseInt(document.getElementById('demand').value) || 10000,
-                extra_tariff_country: document.getElementById('shock-country').value || null,
-                extra_tariff_pct: parseFloat(document.getElementById('shock-pct').value) || 0,
-                blocked_corridor: document.getElementById('blocked-corridor').value || null,
-                suppliers: suppliers
-            };
+    async function uploadCSV() {
+      const fileInput = document.getElementById('csv_file');
+      if (!fileInput.files.length) return;
+      const formData = new FormData();
+      formData.append('file', fileInput.files[0]);
+      const res = await fetch('/api/upload-csv', { method: 'POST', body: formData });
+      const data = await res.json();
+      customSuppliers = data.suppliers;
 
-            const res = await fetch('/api/optimize', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
-            });
-            const out = await res.json();
-            const errBox = document.getElementById('err-box');
+      const select = document.getElementById('shock_country');
+      const countries = [...new Set(customSuppliers.map(s => s.country))];
+      select.innerHTML = countries.map(c => `<option value="${c}">${c}</option>`).join('');
+      runSolver();
+    }
 
-            if (!out.feasible) {
-                errBox.style.display = 'block';
-                errBox.innerText = out.error;
-                return;
-            }
-            errBox.style.display = 'none';
+    async function runSolver() {
+      const payload = {
+        demand: parseInt(document.getElementById('demand').value, 10) || 15000,
+        shock_country: document.getElementById('shock_country').value,
+        shock_tariff: parseFloat(document.getElementById('shock_tariff').value),
+        max_share_pct: parseFloat(document.getElementById('max_share_pct').value),
+        speed_weight: parseFloat(document.getElementById('speed_weight').value) / 100.0,
+        suppliers: customSuppliers
+      };
 
-            document.getElementById('k-annual').innerText = '$' + out.summary.annualized_savings_usd.toLocaleString();
-            document.getElementById('k-spend').innerText = '$' + out.summary.total_landed_spend_usd.toLocaleString();
-            document.getElementById('k-tariff').innerText = out.summary.blended_tariff_pct.toFixed(1) + '%';
-            document.getElementById('k-lead').innerText = out.summary.avg_lead_time_days.toFixed(1) + ' days';
+      const res = await fetch('/api/optimize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
 
-            document.getElementById('alloc-body').innerHTML = out.allocations.map(a => `
-                <tr>
-                    <td><strong>${a.name}</strong><div style="font-size:11px; color:#64748b;">${a.id}</div></td>
-                    <td>${a.country}<div style="font-size:11px; color:#64748b;">${a.corridor}</div></td>
-                    <td><span class="st st-${a.status}">${a.status}</span></td>
-                    <td>${a.applied_tariff_pct}%</td>
-                    <td>$${a.landed_unit_cost.toFixed(2)}</td>
-                    <td style="min-width:130px;">
-                        <strong>${a.allocated_units.toLocaleString()}</strong> (${a.share_pct}%)
-                        <div class="bar-bg"><div class="bar-fill" style="width:${a.share_pct}%"></div></div>
-                    </td>
-                    <td>$${a.total_spend_usd.toLocaleString()}</td>
-                </tr>
-            `).join('');
-        }
+      if (!data.success) {
+        document.getElementById('status_msg').innerHTML = `<span class="red">${data.error}</span>`;
+        return;
+      }
 
-        async function uploadCSV() {
-            const input = document.getElementById('csv-file');
-            if (!input.files.length) return;
-            const form = new FormData();
-            form.append('file', input.files[0]);
-            const res = await fetch('/api/upload-csv', { method: 'POST', body: form });
-            if (res.ok) {
-                const data = await res.json();
-                suppliers = data.suppliers;
-                runSolver();
-            } else {
-                const err = await res.json();
-                alert(err.detail);
-            }
-        }
+      document.getElementById('kpi_baseline').innerText = '$' + data.baseline_cost.toLocaleString();
+      document.getElementById('kpi_optimal').innerText = '$' + data.optimized_cost.toLocaleString();
+      document.getElementById('kpi_savings').innerText = `$${data.savings.toLocaleString()} (${data.savings_pct}%)`;
 
-        function downloadSampleCSV() {
-            const csv = [
-                "id,name,country,unit_cost_usd,base_tariff_pct,max_monthly_capacity,lead_time_days,corridor",
-                "SUP-CN,Shenzhen Precision Mfg,China,18.50,7.5,12000,22,SUEZ",
-                "SUP-VN,Hai Phong Electronics,Vietnam,20.20,2.5,7500,24,PACIFIC",
-                "SUP-IN,Chennai Industrial Hub,India,19.80,3.0,6500,26,SUEZ",
-                "SUP-MX,Monterrey Nearshore,Mexico,22.90,0.0,6000,5,NEARSHORE_RAIL"
-            ].join("\\n");
-            const blob = new Blob([csv], { type: 'text/csv' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = 'tariffshield_suppliers_template.csv';
-            a.click();
-        }
+      let msg = `Average delivery lead time: <strong>${data.avg_lead_days} days</strong>.`;
+      if (data.relaxed_cap) {
+        msg += ` <span style="color:#fbbf24;">Note: Risk cap was automatically relaxed so total demand could be met.</span>`;
+      }
+      document.getElementById('status_msg').innerHTML = msg;
 
-        init();
-    </script>
+      const tbody = document.getElementById('results_body');
+      tbody.innerHTML = data.allocations.map(a => `
+        <tr>
+          <td><strong>${a.name}</strong><br><span style="color:#9ca3af;font-size:0.78rem;">Tariff: ${a.total_tariff_pct}% | Cap: ${a.capacity.toLocaleString()}</span></td>
+          <td>$${a.effective_unit_cost.toFixed(2)}</td>
+          <td>${a.lead_days}d</td>
+          <td><strong>${a.units.toLocaleString()}</strong></td>
+          <td style="width:150px;">
+            ${a.share_pct}%
+            <div class="bar-wrap"><div class="bar-fill" style="width:${a.share_pct}%"></div></div>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    window.onload = runSolver;
+  </script>
 </body>
-</html>""")
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 8000))
-    uvicorn.run("main:app", host="0.0.0.0", port=port)
+</html>
+"""
