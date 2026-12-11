@@ -37,10 +37,10 @@ CLOUD_KNOWLEDGE_CACHE = {
     "federal_register_docs": [],
     "trade_news": [],
     "rulebook_summary": (
-        "2026 Tariff Rulebook: Section 301 manufacturing overcapacity duties apply on top of base MFN rates; "
-        "Section 232 derivative steel/aluminum/copper duties apply at 25% on full product customs value (50% on pure metal); "
-        "USMCA-compliant Mexican goods enter at 0% base duty; $800 de minimis exemption is eliminated; "
-        "EU/Japan/Korea/Switzerland reciprocal duties generally act as a 10%-12.5% ceiling rather than stacking."
+        "2026 Tariff Rulebook: Extra U.S. tariffs on Chinese goods stack on top of base import rates; "
+        "metal-containing goods often face a 25% duty on total value; "
+        "Mexican goods meeting North American trade rules (USMCA) typically enter at 0% base duty; "
+        "small-parcel duty exemptions ($800 de minimis) no longer apply."
     ),
 }
 
@@ -85,7 +85,7 @@ class AIQueryRequest(BaseModel):
 
 def fetch_live_daily_fx():
     try:
-        req = urllib.request.Request("https://open.er-api.com/v6/latest/USD", headers={"User-Agent": "Tariff-Ultra/6.0"})
+        req = urllib.request.Request("https://open.er-api.com/v6/latest/USD", headers={"User-Agent": "Tariff-Ultra/7.0"})
         with urllib.request.urlopen(req, timeout=4) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             rates = data.get("rates", {})
@@ -114,7 +114,7 @@ def sync_daily_cloud_tariff_knowledge(force: bool = False):
             "https://www.federalregister.gov/api/v1/documents.json?"
             "conditions[term]=tariff+OR+customs+duty+OR+Section+301&per_page=6&order=newest"
         )
-        req = urllib.request.Request(fr_url, headers={"User-Agent": "Tariff-Ultra-CloudRAG/6.0"})
+        req = urllib.request.Request(fr_url, headers={"User-Agent": "Tariff-Ultra-CloudRAG/7.0"})
         with urllib.request.urlopen(req, timeout=5) as resp:
             fr_data = json.loads(resp.read().decode("utf-8"))
             for d in fr_data.get("results", []):
@@ -132,7 +132,7 @@ def sync_daily_cloud_tariff_knowledge(force: bool = False):
     try:
         query = urllib.parse.quote("US tariffs OR Section 301 OR customs duty OR container freight rates")
         url = f"https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
-        req = urllib.request.Request(url, headers={"User-Agent": "Tariff-Ultra-CloudRAG/6.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Tariff-Ultra-CloudRAG/7.0"})
         with urllib.request.urlopen(req, timeout=5) as resp:
             root = ET.fromstring(resp.read())
         presets = ["tariff", "freight", "redsea", "chips", "fxswing"]
@@ -274,7 +274,7 @@ def run_optimization(req: OptimizeRequest):
 
 
 def local_smart_tariff_ai(prompt: str, state: dict, knowledge: dict):
-    """Smart NLU + Live Federal Register & Trade Rulebook Fallback (works without API key)."""
+    """Plain-English NLU fallback so any user understands the answer immediately."""
     q = prompt.lower()
     action = {}
 
@@ -284,8 +284,7 @@ def local_smart_tariff_ai(prompt: str, state: dict, knowledge: dict):
 
     pct_match = re.search(r"(\d{1,3})\s*(?:%|percent)", q)
     if pct_match and any(w in q for w in ["tariff", "duty", "hike", "shock", "tax", "trade war"]):
-        val = min(60, max(0, int(pct_match.group(1))))
-        action["shock_tariff"] = val
+        action["shock_tariff"] = min(60, max(0, int(pct_match.group(1))))
     elif "trade war" in q or "sanction" in q:
         action.setdefault("shock_country", "China")
         action["shock_tariff"] = 45
@@ -300,40 +299,75 @@ def local_smart_tariff_ai(prompt: str, state: dict, knowledge: dict):
     if any(w in q for w in ["fast", "speed", "urgent", "lead time", "transit", "quick", "nearshore"]):
         action["speed_weight"] = 75
 
-    fed_docs = knowledge.get("federal_register_docs") or []
-    latest_doc = fed_docs[0]["title"] if fed_docs else "USTR Section 301 & Section 232 Customs Schedule"
-    allocs = state.get("allocations") or []
-    top_str = ""
-    if allocs:
-        best = max(allocs, key=lambda x: x.get("units", 0))
-        top_str = f" Currently, your optimal anchor hub is {best['name']} ({best['country']}) at ${best['effective_unit_cost']}/unit landed with ${state.get('savings', 0):,.0f} total savings."
+    # Run a fresh calculation if an action was triggered so the numbers in the reply are exact
+    eval_state = state
+    if action:
+        sim_req = OptimizeRequest(
+            demand=action.get("demand", state.get("demand", 15000)),
+            shock_country=action.get("shock_country", "China"),
+            shock_tariff=action.get("shock_tariff", 15.0),
+            max_share_pct=action.get("max_share_pct", 60.0),
+            speed_weight=(action["speed_weight"] / 100.0) if "speed_weight" in action else 0.20,
+        )
+        fresh = run_optimization(sim_req)
+        if fresh.get("success"):
+            eval_state = fresh
 
-    if "section 301" in q or "section 232" in q or "stack" in q or "law" in q or "rule" in q:
+    allocs = eval_state.get("allocations") or []
+    best = max(allocs, key=lambda x: x.get("units", 0)) if allocs else None
+    savings = eval_state.get("savings", 0)
+    lead = eval_state.get("avg_lead_days", 0)
+
+    if action:
+        summary_bits = []
+        if "shock_country" in action or "shock_tariff" in action:
+            summary_bits.append(f"added a +{action.get('shock_tariff', 15)}% tariff test on {action.get('shock_country', 'China')}")
+        if "demand" in action:
+            summary_bits.append(f"updated order size to {action['demand']:,} units")
+        if "max_share_pct" in action:
+            summary_bits.append(f"limited any single factory to {action['max_share_pct']}% of the order")
+        if "speed_weight" in action:
+            summary_bits.append("prioritized faster shipping routes")
+
+        top_line = f"• Top Factory: {best['name']} ({best['country']}) takes {best['share_pct']}% at ${best['effective_unit_cost']}/unit.\n" if best else ""
         reply = (
-            f"Under current trade rules, tariffs typically stack on customs value: base MFN + Section 301 (overcapacity/forced-labor) + "
-            f"Section 232 (25% on full value of metal-derivative goods). Latest Federal Register feed: '{latest_doc}'.{top_str}"
+            f"Bottom Line: I {', '.join(summary_bits)} and rebalanced your order automatically.\n\n"
+            f"{top_line}"
+            f"• Money Saved: You avoid ${savings:,.0f} in extra tariff and shipping costs.\n"
+            f"• Delivery Time: Average shipping takes {lead} days.\n\n"
+            f"Next Step: Check the PO Optimizer tab to review the updated split, or ask me to test another country."
         )
-    elif "usmca" in q or "mexico" in q:
+    elif "section 301" in q or "section 232" in q or "stack" in q or "law" in q or "rule" in q:
         reply = (
-            f"USMCA-qualifying Mexican assembly generally enters at 0% base duty with 5-day ground transit, bypassing ocean freight spikes "
-            f"and Section 301 duties.{top_str}"
+            "Bottom Line: Import taxes add up on top of each other depending on where your product is made and what it contains.\n\n"
+            "• Base + Extra Country Tax: Standard import rates stack with extra tariffs on Chinese electronics (Section 301).\n"
+            "• Metal Rule (Section 232): Products containing steel, aluminum, or copper often face an extra 25% duty on their full value.\n"
+            "• Tax-Free Options: Qualifying factories in Mexico (USMCA) typically enter at 0% base import tax.\n\n"
+            "Next Step: Ask me to 'simulate a 40% tariff hike on China' to see how shifting orders protects your budget."
         )
-    elif action:
-        changes = ", ".join(f"{k}={v}" for k, v in action.items())
+    elif "mexico" in q or "usmca" in q:
         reply = (
-            f"Updated your LP solver ({changes}) against live daily FX and Federal Register rules ({latest_doc}).{top_str}"
+            "Bottom Line: Shipping from Mexico avoids import tariffs and cuts delivery time to 5 days.\n\n"
+            "• Zero Import Tax: Qualifying goods made in Mexico typically enter at 0% base duty under North American trade rules.\n"
+            "• Fast Delivery: Ground shipping takes 5 days instead of 16–22 days by ocean from Asia.\n"
+            "• Trade-Off: Factory unit price is higher ($52.40), so it pays off most when tariffs or ocean delays spike.\n\n"
+            "Next Step: Ask me to 'prioritize fast delivery' to shift more units to Mexico."
         )
     else:
+        top_line = f"• Main Hub: {best['name']} ({best['country']}) handles {best['share_pct']}% of your order.\n" if best else ""
         reply = (
-            f"Live Cloud Knowledge Sync ({knowledge.get('last_sync') or 'Active'}): Tracking '{latest_doc}'. "
-            f"{knowledge.get('rulebook_summary')}{top_str}"
+            f"Bottom Line: Your current plan saves ${savings:,.0f} by splitting orders across lower-tariff countries.\n\n"
+            f"{top_line}"
+            f"• Shipping Speed: Average delivery time is {lead} days.\n"
+            f"• Cost Protection: High-tariff corridors are automatically reduced so you don't overpay.\n\n"
+            "Next Step: Ask me a 'what-if' question—for example, 'What if China tariffs go up 40%?'"
         )
 
-    return {"reply": reply, "action": action or None, "tools_used": ["local_nlu", "federal_register_cache"]}
+    return {"reply": reply, "action": action or None, "tools_used": ["plain_english_advisor"]}
 
 
 def run_agentic_gemini_copilot(req: AIQueryRequest, kb: dict) -> Optional[dict]:
-    """Agentic Gemini Co-Pilot with Function Calling (Hands), Google Search Grounding (Live Web), and Multi-Turn Memory."""
+    """Agentic Gemini Co-Pilot with Function Calling, Google Search Grounding, and Plain-English Output."""
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key or not HAS_GENAI:
         return None
@@ -348,7 +382,7 @@ def run_agentic_gemini_copilot(req: AIQueryRequest, kb: dict) -> Optional[dict]:
         max_share_pct: float = 60.0,
         speed_weight: float = 0.20,
     ) -> dict:
-        """Runs the HiGHS Linear Programming solver with updated policy parameters and returns exact supplier allocations, landed costs, lead times, and savings."""
+        """Runs the Linear Programming solver with updated parameters and returns exact supplier allocations, landed costs, lead times, and savings."""
         tools_invoked.append("simulate_procurement_scenario")
         captured_action["demand"] = int(demand)
         captured_action["shock_country"] = shock_country
@@ -369,22 +403,24 @@ def run_agentic_gemini_copilot(req: AIQueryRequest, kb: dict) -> Optional[dict]:
         client = genai.Client(api_key=api_key)
 
         system_prompt = (
-            "You are Tariff-Ultra AI, an autonomous global supply-chain, customs, and landed-cost strategist. "
-            "You have access to:\n"
-            "1) `simulate_procurement_scenario` — a real Python HiGHS Linear Programming tool. Whenever the user asks 'what if', "
-            "proposes a tariff hike, changes demand, asks to speed up delivery, or asks to cap supplier risk, CALL this tool with the exact parameters "
-            "instead of guessing math.\n"
-            "2) Live Google Search grounding — use it whenever asked about current tariff policies, Section 301/232 updates, USMCA rules, or port disruptions.\n\n"
-            f"CURRENT DASHBOARD STATE:\n{json.dumps(req.current_state)}\n\n"
-            f"LATEST FEDERAL REGISTER & RULEBOOK CONTEXT:\n{kb.get('rulebook_summary')}\n"
-            "Respond concisely, clearly, and directly with concrete numbers and recommendations."
+            "You are Tariff-Ultra AI, a helpful procurement assistant for a busy business owner. "
+            "Speak in simple, everyday plain English—NEVER use complex legal or math jargon (avoid terms like 'MFN', 'CIF stacking', 'HiGHS LP', or 'derivative customs valuation' unless the user specifically asks).\n\n"
+            "1) Whenever the user asks 'what if', proposes a tariff hike, changes order size, or asks to speed up delivery, CALL `simulate_procurement_scenario` first so your numbers are exact.\n"
+            "2) Use Google Search grounding when asked about current tariff news or trade policies.\n\n"
+            "Format EVERY reply strictly like this:\n"
+            "Bottom Line: One short sentence explaining the result in plain English.\n\n"
+            "• Top Factory: Which country/supplier gets the biggest share and its per-unit cost.\n"
+            "• Money Saved: Exact dollars saved compared to not adjusting the order.\n"
+            "• Delivery Time: Weighted average shipping days.\n\n"
+            "Next Step: One simple, actionable suggestion the user can try next.\n\n"
+            f"CURRENT ORDER STATE:\n{json.dumps(req.current_state)}\n"
         )
 
         contents = []
         for turn in (req.history or [])[-8:]:
             role = "user" if turn.role == "user" else "model"
             contents.append(types.Content(role=role, parts=[types.Part.from_text(text=turn.text)]))
-        contents.append(types.Content(role="user", parts=[types.Part.from_text(text=req.prompt)]))
+        contents.append(types.Content(role=role, parts=[types.Part.from_text(text=req.prompt)]))
 
         config = types.GenerateContentConfig(
             system_instruction=system_prompt,
@@ -407,7 +443,7 @@ def run_agentic_gemini_copilot(req: AIQueryRequest, kb: dict) -> Optional[dict]:
                 tools_invoked.append("google_search")
 
         return {
-            "reply": response.text or "Scenario evaluated.",
+            "reply": response.text or "Bottom Line: Order updated.",
             "action": captured_action if captured_action else None,
             "tools_used": list(dict.fromkeys(tools_invoked)),
         }
@@ -512,7 +548,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div>
         <div class="flex items-center gap-2">
           <span class="font-extrabold tracking-tight text-white text-base">TARIFF-ULTRA</span>
-          <span class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">Agentic AI + HiGHS LP</span>
+          <span class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">Plain-English AI + LP</span>
         </div>
         <p class="text-xs text-slate-400">Live Federal Register Sync • CIF Landed-Cost & Procurement Engine</p>
       </div>
@@ -540,7 +576,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <span>2. Cloud Tariff Knowledge</span><span class="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 text-[10px]">DAILY</span>
         </button>
         <button type="button" data-tab="ai" class="tab-btn sink-btn w-full text-left px-3 py-2.5 rounded-xl border border-transparent text-xs font-semibold text-slate-300 flex items-center justify-between">
-          <span>3. Agentic AI Co-Pilot</span><span class="px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-300 text-[10px]">TOOLS</span>
+          <span>3. AI Co-Pilot (Plain English)</span><span class="px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-300 text-[10px]">AI</span>
         </button>
         <button type="button" data-tab="ledger" class="tab-btn sink-btn w-full text-left px-3 py-2.5 rounded-xl border border-transparent text-xs font-semibold text-slate-300 flex items-center justify-between">
           <span>4. Supplier Rate Ledger</span><span class="text-amber-400 mono">4</span>
@@ -646,7 +682,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="sink-btn panel p-3.5 border border-emerald-500/30 bg-emerald-950/15 flex items-center justify-between gap-3">
           <div class="text-xs text-slate-200" id="insight-text">Calculating optimal global allocation...</div>
           <button type="button" data-tab="ai" class="sink-btn shrink-0 px-3 py-1.5 rounded-lg bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-xs font-bold">
-            Ask Agentic AI
+            Ask AI Co-Pilot
           </button>
         </div>
 
@@ -703,40 +739,41 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div id="news-grid" class="grid grid-cols-1 md:grid-cols-2 gap-4"></div>
       </section>
 
-      <!-- TAB 3: AGENTIC AI CO-PILOT -->
+      <!-- TAB 3: PLAIN-ENGLISH AI CO-PILOT -->
       <section id="view-ai" class="hidden space-y-4">
         <div class="panel p-4 space-y-3">
           <div class="flex items-center justify-between flex-wrap gap-2">
             <div>
-              <h2 class="text-sm font-bold text-white">Tariff-Ultra Agentic AI Co-Pilot (Function Calling + Google Search Grounding)</h2>
-              <p class="text-xs text-slate-400">Executes real SciPy LP simulations, searches live trade policies, and remembers multi-turn conversation context</p>
+              <h2 class="text-sm font-bold text-white">Tariff-Ultra AI Co-Pilot (Clear, Jargon-Free Answers)</h2>
+              <p class="text-xs text-slate-400">Ask any "what-if" question in plain English—the AI updates your order and shows you the exact savings in 3 simple points</p>
             </div>
             <div class="flex items-center gap-2">
-              <button type="button" data-action="clear-chat" class="sink-btn px-2.5 py-1 rounded-lg bg-[#0d151e] border border-[#1d2e3f] text-[11px] text-slate-300">Clear Memory</button>
-              <span class="px-2.5 py-1 rounded-full bg-purple-500/15 border border-purple-500/30 text-purple-300 text-[11px] font-bold">Agent Loop Active</span>
+              <button type="button" data-action="clear-chat" class="sink-btn px-2.5 py-1 rounded-lg bg-[#0d151e] border border-[#1d2e3f] text-[11px] text-slate-300">Clear Chat</button>
+              <span class="px-2.5 py-1 rounded-full bg-purple-500/15 border border-purple-500/30 text-purple-300 text-[11px] font-bold">Plain-English Mode</span>
             </div>
           </div>
 
           <div class="flex flex-wrap gap-2">
-            <button type="button" data-ai-prompt="Run a simulation where China tariffs jump by 45% and demand is 22,000 units, then explain the savings." class="sink-btn px-3 py-1.5 rounded-lg bg-[#0b131c] border border-[#1b2c3d] text-xs text-slate-200">
-              "Simulate +45% China hike & 22k units"
+            <button type="button" data-ai-prompt="What if China tariffs jump by 45% and I need 22,000 units?" class="sink-btn px-3 py-1.5 rounded-lg bg-[#0b131c] border border-[#1b2c3d] text-xs text-slate-200">
+              "What if China tariffs jump 45%?"
             </button>
-            <button type="button" data-ai-prompt="Now cap every supplier at 40% max share and compare how the order splits." class="sink-btn px-3 py-1.5 rounded-lg bg-[#0b131c] border border-[#1b2c3d] text-xs text-slate-200">
-              "Follow up: cap every supplier at 40%"
+            <button type="button" data-ai-prompt="Now limit every factory to 40% max share" class="sink-btn px-3 py-1.5 rounded-lg bg-[#0b131c] border border-[#1b2c3d] text-xs text-slate-200">
+              "Limit every factory to 40%"
             </button>
-            <button type="button" data-ai-prompt="Search the latest U.S. Section 301 and Section 232 tariff stacking rules and tell me how they affect my order." class="sink-btn px-3 py-1.5 rounded-lg bg-[#0b131c] border border-[#1b2c3d] text-xs text-slate-200">
-              "Check live Section 301 & 232 stacking rules"
+            <button type="button" data-ai-prompt="How can Mexico save me import taxes and shipping time?" class="sink-btn px-3 py-1.5 rounded-lg bg-[#0b131c] border border-[#1b2c3d] text-xs text-slate-200">
+              "How does Mexico save tax & time?"
             </button>
           </div>
 
           <div id="ai-chat-log" class="h-72 overflow-y-auto p-3 rounded-xl bg-[#030609] border border-[#13202c] space-y-2.5 text-xs">
-            <div class="p-2.5 rounded-lg bg-emerald-950/25 border border-emerald-500/30 text-emerald-200">
-              <strong>Tariff-Ultra Agent:</strong> Equipped with Python LP Solver tool-calling, Google Search grounding, and multi-turn memory. Ask a question or run a multi-step scenario!
+            <div class="p-3 rounded-lg bg-emerald-950/25 border border-emerald-500/30 text-emerald-100 space-y-1">
+              <div class="font-bold text-emerald-400">Tariff-Ultra AI</div>
+              <div>Ask me any question in plain English—for example, <em>"What if China tariffs rise 40%?"</em> or <em>"How do I get faster delivery?"</em> I will run the numbers and explain the result clearly.</div>
             </div>
           </div>
 
           <div class="flex gap-2">
-            <input id="ai-input" type="text" placeholder="Ask Tariff-Ultra Agent (e.g., Simulate +40% India duty and compare with Vietnam)..." class="flex-1 px-3.5 py-2.5 rounded-xl bg-[#030609] border border-[#1a2938] text-white text-xs focus:border-emerald-500 outline-none" />
+            <input id="ai-input" type="text" placeholder="Type a plain-English question (e.g., What if India tariff rises 30%?)..." class="flex-1 px-3.5 py-2.5 rounded-xl bg-[#030609] border border-[#1a2938] text-white text-xs focus:border-emerald-500 outline-none" />
             <button type="button" data-action="ai-send" class="sink-btn px-4 py-2.5 rounded-xl bg-emerald-500 text-black font-bold text-xs">
               Send
             </button>
@@ -894,7 +931,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       const topHub = [...data.allocations].sort((a, b) => b.units - a.units)[0];
       document.getElementById('insight-text').innerHTML =
-        `<strong class="text-emerald-400">LP Optimal Strategy:</strong> Allocated <strong>${topHub.share_pct}%</strong> (${topHub.units.toLocaleString()} units) to <strong>${topHub.name} (${topHub.country})</strong>, avoiding <strong class="text-emerald-300">$${Math.round(data.savings).toLocaleString()}</strong> in tariff & freight exposure.`;
+        `<strong class="text-emerald-400">Optimal Plan:</strong> Sent <strong>${topHub.share_pct}%</strong> (${topHub.units.toLocaleString()} units) to <strong>${topHub.name} (${topHub.country})</strong>, saving <strong class="text-emerald-300">$${Math.round(data.savings).toLocaleString()}</strong> in extra tariff & shipping costs.`;
 
       const bar = document.getElementById('alloc-bar');
       const legend = document.getElementById('alloc-legend');
@@ -992,12 +1029,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
       } catch (_) {}
     }
 
+    function formatPlainEnglishCard(rawText) {
+      return rawText
+        .replace(/&/g, '&').replace(/</g, '<').replace(/>/g, '>')
+        .replace(/\*\*(.*?)\*\*/g, '<strong class="text-white">$1</strong>')
+        .replace(/^Bottom Line:(.*)$/gm, '<div class="p-2 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-200 font-semibold"><span class="text-emerald-400 font-extrabold uppercase text-[10px] tracking-wider block mb-0.5">Bottom Line</span>$1</div>')
+        .replace(/^Next Step:(.*)$/gm, '<div class="pt-1.5 border-t border-emerald-500/20 text-cyan-300 text-[11px]"><strong class="text-cyan-400">Next Step:</strong>$1</div>');
+    }
+
     async function sendAIQuery(promptText) {
       if (!promptText || !promptText.trim()) return;
       const log = document.getElementById('ai-chat-log');
       log.innerHTML += `<div class="p-2.5 rounded-lg bg-[#0d1722] border border-[#1d2e3f] text-slate-200"><strong>You:</strong> ${promptText}</div>`;
       const thinkingId = 'thinking-' + Date.now();
-      log.innerHTML += `<div id="${thinkingId}" class="p-2 rounded-lg text-slate-400 italic">Agent executing tool loop...</div>`;
+      log.innerHTML += `<div id="${thinkingId}" class="p-2 rounded-lg text-slate-400 italic">Running numbers...</div>`;
       log.scrollTop = log.scrollHeight;
       document.getElementById('ai-input').value = '';
 
@@ -1031,14 +1076,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
             runSolver();
           }
 
-          const toolBadges = (data.tools_used || []).map(t => `<span class="px-1.5 py-0.5 rounded bg-purple-500/20 border border-purple-500/35 text-purple-300 text-[10px] mono">⚡ ${t}</span>`).join(' ');
           log.innerHTML += `
-            <div class="p-2.5 rounded-lg bg-emerald-950/30 border border-emerald-500/35 text-emerald-200 space-y-1.5">
-              <div class="flex items-center justify-between flex-wrap gap-1">
-                <strong>Tariff-Ultra Agent:</strong>
-                <div class="flex gap-1">${toolBadges}</div>
-              </div>
-              <div class="leading-relaxed whitespace-pre-line">${data.reply}</div>
+            <div class="p-3 rounded-lg bg-[#071118] border border-emerald-500/35 text-slate-200 space-y-2 leading-relaxed whitespace-pre-line">
+              ${formatPlainEnglishCard(data.reply)}
             </div>`;
           log.scrollTop = log.scrollHeight;
         }
@@ -1093,7 +1133,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         if (act === 'ai-send') sendAIQuery(document.getElementById('ai-input').value);
         if (act === 'clear-chat') {
           chatHistory = [];
-          document.getElementById('ai-chat-log').innerHTML = `<div class="p-2.5 rounded-lg bg-emerald-950/25 border border-emerald-500/30 text-emerald-200"><strong>Tariff-Ultra Agent:</strong> Conversation memory cleared. Ready for a new scenario.</div>`;
+          document.getElementById('ai-chat-log').innerHTML = `<div class="p-3 rounded-lg bg-emerald-950/25 border border-emerald-500/30 text-emerald-100"><strong class="text-emerald-400">Tariff-Ultra AI:</strong> Chat cleared. Ask me any new question!</div>`;
         }
         if (act === 'apply-ledger') {
           document.querySelectorAll('#ledger-tbody input').forEach(inp => {
