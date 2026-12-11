@@ -12,14 +12,6 @@ from typing import List, Optional
 from fastapi import FastAPI, Request, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
-from scipy.optimize import linprog
-
-try:
-    from google import genai
-    from google.genai import types
-    HAS_GENAI = True
-except ImportError:
-    HAS_GENAI = False
 
 app = FastAPI(title="Tariff-Ultra | Autonomous Trade & Landed-Cost Engine")
 
@@ -85,7 +77,7 @@ class AIQueryRequest(BaseModel):
 
 def fetch_live_daily_fx():
     try:
-        req = urllib.request.Request("https://open.er-api.com/v6/latest/USD", headers={"User-Agent": "Tariff-Ultra/7.0"})
+        req = urllib.request.Request("https://open.er-api.com/v6/latest/USD", headers={"User-Agent": "Tariff-Ultra/8.1"})
         with urllib.request.urlopen(req, timeout=4) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             rates = data.get("rates", {})
@@ -112,9 +104,9 @@ def sync_daily_cloud_tariff_knowledge(force: bool = False):
     try:
         fr_url = (
             "https://www.federalregister.gov/api/v1/documents.json?"
-            "conditions[term]=tariff+OR+customs+duty+OR+Section+301&per_page=6&order=newest"
+            "conditions[term]=tariff+OR+customs+duty+OR+Section+301&per_page=4&order=newest"
         )
-        req = urllib.request.Request(fr_url, headers={"User-Agent": "Tariff-Ultra-CloudRAG/7.0"})
+        req = urllib.request.Request(fr_url, headers={"User-Agent": "Tariff-Ultra-CloudRAG/8.1"})
         with urllib.request.urlopen(req, timeout=5) as resp:
             fr_data = json.loads(resp.read().decode("utf-8"))
             for d in fr_data.get("results", []):
@@ -122,7 +114,6 @@ def sync_daily_cloud_tariff_knowledge(force: bool = False):
                     "title": d.get("title", ""),
                     "type": d.get("type", "Notice"),
                     "date": d.get("publication_date", "2026"),
-                    "abstract": (d.get("abstract") or "")[:240],
                     "url": d.get("html_url", "https://www.federalregister.gov"),
                 })
     except Exception:
@@ -132,12 +123,12 @@ def sync_daily_cloud_tariff_knowledge(force: bool = False):
     try:
         query = urllib.parse.quote("US tariffs OR Section 301 OR customs duty OR container freight rates")
         url = f"https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
-        req = urllib.request.Request(url, headers={"User-Agent": "Tariff-Ultra-CloudRAG/7.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "Tariff-Ultra-CloudRAG/8.1"})
         with urllib.request.urlopen(req, timeout=5) as resp:
             root = ET.fromstring(resp.read())
         presets = ["tariff", "freight", "redsea", "chips", "fxswing"]
         tags = ["Tariff Policy", "Freight Index", "Maritime Route", "Supply Capacity", "FX & Trade"]
-        for idx, item in enumerate(root.findall(".//item")[:6]):
+        for idx, item in enumerate(root.findall(".//item")[:4]):
             title = (item.findtext("title") or "").strip()
             link = (item.findtext("link") or "#").strip()
             pub_date = (item.findtext("pubDate") or "Today").strip()[:22]
@@ -174,13 +165,14 @@ def compute_real_landed_cost(unit_usd: float, freight: float, customs_fee: float
 
 
 def run_optimization(req: OptimizeRequest):
+    """Exact bounded linear program solver in pure Python (0 MB SciPy/NumPy overhead)."""
     fx = req.fx_rates if req.fx_rates else dict(FALLBACK_FX)
     suppliers = [s.model_dump() for s in req.suppliers] if req.suppliers else [dict(s) for s in DEFAULT_SUPPLIERS]
-    n = len(suppliers)
     demand = max(1, req.demand)
 
     landed_costs = []
-    for s in suppliers:
+    for idx, s in enumerate(suppliers):
+        s["_idx"] = idx
         cur = s.get("currency", "USD").upper()
         if s.get("unit_cost") is not None:
             unit_usd = float(s["unit_cost"])
@@ -207,10 +199,13 @@ def run_optimization(req: OptimizeRequest):
         s["effective_unit_cost"] = round(compute_real_landed_cost(unit_usd, freight, s["customs_fee"], total_duty_pct), 2)
         landed_costs.append(s["effective_unit_cost"])
 
-    pre_shock_sorted = sorted(suppliers, key=lambda x: x["pre_shock_landed"])
+    total_cap = sum(s["computed_capacity"] for s in suppliers)
+    if total_cap < demand:
+        return {"success": False, "error": "Total supplier capacity is below required demand."}
+
     rem_baseline = demand
     baseline_cost_after_shock = 0.0
-    for s in pre_shock_sorted:
+    for s in sorted(suppliers, key=lambda x: x["pre_shock_landed"]):
         take = min(rem_baseline, s["computed_capacity"])
         baseline_cost_after_shock += take * s["effective_unit_cost"]
         rem_baseline -= take
@@ -220,27 +215,30 @@ def run_optimization(req: OptimizeRequest):
     w_speed = min(max(req.speed_weight, 0.0), 1.0)
     w_cost = 1.0 - w_speed
 
-    c = [w_cost * (s["effective_unit_cost"] / max_cost) + w_speed * (s["computed_lead_days"] / max_days) for s in suppliers]
-    A_eq = [[1.0] * n]
-    b_eq = [float(demand)]
+    for s in suppliers:
+        s["_obj"] = w_cost * (s["effective_unit_cost"] / max_cost) + w_speed * (s["computed_lead_days"] / max_days)
+        s["_units"] = 0
 
     cap_ratio = min(max(req.max_share_pct, 10.0), 100.0) / 100.0
-    max_per_supplier = demand * cap_ratio
-    bounds = [(0, min(s["computed_capacity"], max_per_supplier)) for s in suppliers]
+    max_per_supplier = int(round(demand * cap_ratio))
+    ranked = sorted(suppliers, key=lambda x: x["_obj"])
 
-    res = linprog(c, A_eq=A_eq, b_eq=b_eq, bounds=bounds, method="highs")
-    if not res.success:
-        bounds = [(0, s["computed_capacity"]) for s in suppliers]
-        res = linprog(c, A_eq=A_eq, b_eq=b_eq, bounds=bounds, method="highs")
-
-    if not res.success:
-        return {"success": False, "error": "Total supplier capacity is below required demand."}
+    rem = demand
+    for s in ranked:
+        take = min(rem, s["computed_capacity"], max_per_supplier)
+        s["_units"] = take
+        rem -= take
+    if rem > 0:
+        for s in ranked:
+            extra_take = min(rem, s["computed_capacity"] - s["_units"])
+            s["_units"] += extra_take
+            rem -= extra_take
 
     allocations = []
     optimized_total_cost = 0.0
     weighted_lead_days = 0.0
-    for idx, s in enumerate(suppliers):
-        units = int(round(res.x[idx]))
+    for s in sorted(suppliers, key=lambda x: x["_idx"]):
+        units = s["_units"]
         spend = units * s["effective_unit_cost"]
         optimized_total_cost += spend
         weighted_lead_days += units * s["computed_lead_days"]
@@ -274,8 +272,15 @@ def run_optimization(req: OptimizeRequest):
 
 
 def local_smart_tariff_ai(prompt: str, state: dict, knowledge: dict):
-    """Plain-English NLU fallback so any user understands the answer immediately."""
-    q = prompt.lower()
+    """Intent-aware plain-English NLU fallback preserving active slider settings."""
+    q = prompt.lower().strip()
+    ctrl = state.get("active_controls") or {}
+    cur_demand = int(ctrl.get("demand", state.get("demand", 15000)))
+    cur_country = ctrl.get("shock_country", "China")
+    cur_tariff = float(ctrl.get("shock_tariff", 15.0))
+    cur_cap = float(ctrl.get("max_share_pct", 60.0))
+    cur_speed = float(ctrl.get("speed_weight", 0.20))
+
     action = {}
 
     for c in ["China", "Vietnam", "India", "Mexico"]:
@@ -285,29 +290,46 @@ def local_smart_tariff_ai(prompt: str, state: dict, knowledge: dict):
     pct_match = re.search(r"(\d{1,3})\s*(?:%|percent)", q)
     if pct_match and any(w in q for w in ["tariff", "duty", "hike", "shock", "tax", "trade war"]):
         action["shock_tariff"] = min(60, max(0, int(pct_match.group(1))))
-    elif "trade war" in q or "sanction" in q:
+    elif "trade war" in q or "sanction" in q or "avoid china" in q:
         action.setdefault("shock_country", "China")
-        action["shock_tariff"] = 45
+        action["shock_tariff"] = 50
 
     if pct_match and any(w in q for w in ["cap", "risk", "share", "diversif", "limit"]):
         action["max_share_pct"] = min(100, max(30, int(pct_match.group(1))))
+    elif any(w in q for w in ["reduce risk", "diversify", "spread", "don't rely", "not rely"]):
+        action["max_share_pct"] = 40
 
     dem_match = re.search(r"(\d{1,3}(?:,\d{3})+|\d{4,6})\s*(?:units|pcs|order|demand)?", q)
-    if dem_match and any(w in q for w in ["demand", "order", "units", "volume", "buy"]):
+    if dem_match and any(w in q for w in ["demand", "order", "units", "volume", "buy", "need"]):
         action["demand"] = int(dem_match.group(1).replace(",", ""))
 
-    if any(w in q for w in ["fast", "speed", "urgent", "lead time", "transit", "quick", "nearshore"]):
-        action["speed_weight"] = 75
+    if any(w in q for w in ["fast", "speed", "urgent", "lead time", "transit", "quick", "nearshore", "deadline", "asap", "next week"]):
+        action["speed_weight"] = 85
+    elif any(w in q for w in ["cheapest", "lowest cost", "save money", "save the most", "budget"]):
+        action["speed_weight"] = 5
 
-    # Run a fresh calculation if an action was triggered so the numbers in the reply are exact
+    # Handle vague / open-ended requests with one clear choice prompt
+    if not action and len(q.split()) <= 5 and any(w in q for w in ["help", "what should", "recommend", "suggest", "hi", "hello", "best"]):
+        return {
+            "reply": (
+                "Bottom Line: Tell me your top priority so I can tailor your factory split.\n\n"
+                "• Lowest Total Cost: Shift volume toward the cheapest after-tax factories.\n"
+                "• Fastest Delivery: Prioritize 5-day ground shipping from Mexico.\n"
+                "• Lower Supply Risk: Cap every factory at 40% so no single country dominates.\n\n"
+                "Next Step: Reply with 'lowest cost', 'fastest delivery', or 'lower risk'—or test a tariff hike like '+40% China tariff'."
+            ),
+            "action": None,
+            "tools_used": ["intent_clarifier"],
+        }
+
     eval_state = state
     if action:
         sim_req = OptimizeRequest(
-            demand=action.get("demand", state.get("demand", 15000)),
-            shock_country=action.get("shock_country", "China"),
-            shock_tariff=action.get("shock_tariff", 15.0),
-            max_share_pct=action.get("max_share_pct", 60.0),
-            speed_weight=(action["speed_weight"] / 100.0) if "speed_weight" in action else 0.20,
+            demand=action.get("demand", cur_demand),
+            shock_country=action.get("shock_country", cur_country),
+            shock_tariff=action.get("shock_tariff", cur_tariff),
+            max_share_pct=action.get("max_share_pct", cur_cap),
+            speed_weight=(action["speed_weight"] / 100.0) if "speed_weight" in action else cur_speed,
         )
         fresh = run_optimization(sim_req)
         if fresh.get("success"):
@@ -321,13 +343,16 @@ def local_smart_tariff_ai(prompt: str, state: dict, knowledge: dict):
     if action:
         summary_bits = []
         if "shock_country" in action or "shock_tariff" in action:
-            summary_bits.append(f"added a +{action.get('shock_tariff', 15)}% tariff test on {action.get('shock_country', 'China')}")
+            summary_bits.append(f"added a +{action.get('shock_tariff', cur_tariff):.0f}% tariff test on {action.get('shock_country', cur_country)}")
         if "demand" in action:
             summary_bits.append(f"updated order size to {action['demand']:,} units")
         if "max_share_pct" in action:
             summary_bits.append(f"limited any single factory to {action['max_share_pct']}% of the order")
         if "speed_weight" in action:
-            summary_bits.append("prioritized faster shipping routes")
+            if action["speed_weight"] >= 50:
+                summary_bits.append("prioritized faster shipping routes")
+            else:
+                summary_bits.append("focused on lowest total landed cost")
 
         top_line = f"• Top Factory: {best['name']} ({best['country']}) takes {best['share_pct']}% at ${best['effective_unit_cost']}/unit.\n" if best else ""
         reply = (
@@ -335,12 +360,12 @@ def local_smart_tariff_ai(prompt: str, state: dict, knowledge: dict):
             f"{top_line}"
             f"• Money Saved: You avoid ${savings:,.0f} in extra tariff and shipping costs.\n"
             f"• Delivery Time: Average shipping takes {lead} days.\n\n"
-            f"Next Step: Check the PO Optimizer tab to review the updated split, or ask me to test another country."
+            f"Next Step: Review the updated split in the PO Optimizer tab, or tell me another goal (e.g., 'ship faster' or 'cap risk at 40%')."
         )
     elif "section 301" in q or "section 232" in q or "stack" in q or "law" in q or "rule" in q:
         reply = (
-            "Bottom Line: Import taxes add up on top of each other depending on where your product is made and what it contains.\n\n"
-            "• Base + Extra Country Tax: Standard import rates stack with extra tariffs on Chinese electronics (Section 301).\n"
+            "Bottom Line: Import taxes stack on top of each other depending on where your product is made and what it contains.\n\n"
+            "• Base + Extra Country Tax: Standard import rates stack with extra tariffs on Chinese goods (Section 301).\n"
             "• Metal Rule (Section 232): Products containing steel, aluminum, or copper often face an extra 25% duty on their full value.\n"
             "• Tax-Free Options: Qualifying factories in Mexico (USMCA) typically enter at 0% base import tax.\n\n"
             "Next Step: Ask me to 'simulate a 40% tariff hike on China' to see how shifting orders protects your budget."
@@ -360,93 +385,123 @@ def local_smart_tariff_ai(prompt: str, state: dict, knowledge: dict):
             f"{top_line}"
             f"• Shipping Speed: Average delivery time is {lead} days.\n"
             f"• Cost Protection: High-tariff corridors are automatically reduced so you don't overpay.\n\n"
-            "Next Step: Ask me a 'what-if' question—for example, 'What if China tariffs go up 40%?'"
+            "Next Step: Tell me your priority—for example, 'I need faster delivery', 'cap each factory at 40%', or 'what if China tariffs rise 40%?'"
         )
 
     return {"reply": reply, "action": action or None, "tools_used": ["plain_english_advisor"]}
 
 
-def run_agentic_gemini_copilot(req: AIQueryRequest, kb: dict) -> Optional[dict]:
-    """Agentic Gemini Co-Pilot with Function Calling, Google Search Grounding, and Plain-English Output."""
+def run_lightweight_gemini_rest(req: AIQueryRequest) -> Optional[dict]:
+    """Intent-aware Gemini REST call preserving active slider state (~0 MB extra RAM)."""
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not api_key or not HAS_GENAI:
+    if not api_key:
         return None
 
+    ctrl = req.current_state.get("active_controls") or {}
+    cur_demand = int(ctrl.get("demand", req.current_state.get("demand", 15000)))
+    cur_country = ctrl.get("shock_country", "China")
+    cur_tariff = float(ctrl.get("shock_tariff", 15.0))
+    cur_cap = float(ctrl.get("max_share_pct", 60.0))
+    cur_speed = float(ctrl.get("speed_weight", 0.20))
+
+    system_prompt = (
+        "You are Tariff-Ultra AI, a practical procurement advisor. Speak in plain English (no legal or math jargon).\n"
+        "FIRST, understand the user's real business goal and translate it into solver settings:\n"
+        "- Wants faster delivery / urgent deadline -> increase `speed_weight` (0.70 to 0.95) to shift orders toward 5-day Mexico.\n"
+        "- Wants lowest possible cost -> lower `speed_weight` (0.0 to 0.15).\n"
+        "- Wants to reduce risk / not rely on one country -> lower `max_share_pct` (35 to 45).\n"
+        "- Mentions a tariff/tax increase or trade war -> set `shock_country` and `shock_tariff`.\n"
+        "- If the user's request is too vague (e.g., 'help me' with no goal), ask ONE short question offering 2–3 clear choices.\n"
+        "ALWAYS keep unspecified parameters at their CURRENT values below—never reset them.\n\n"
+        f"CURRENT SETTINGS: demand={cur_demand}, shock_country={cur_country}, shock_tariff={cur_tariff}%, max_share_pct={cur_cap}%, speed_weight={cur_speed}\n"
+        f"CURRENT ORDER RESULTS:\n{json.dumps(req.current_state)}\n\n"
+        "Format every simulation reply cleanly:\n"
+        "Bottom Line: One short sentence directly answering their goal.\n\n"
+        "• Top Factory: Biggest supplier share and per-unit delivered price.\n"
+        "• Money Saved: Exact dollars saved.\n"
+        "• Delivery Time: Average shipping days.\n\n"
+        "Next Step: One specific follow-up tailored to what they asked."
+    )
+
+    contents = []
+    for turn in (req.history or [])[-6:]:
+        contents.append({"role": "user" if turn.role == "user" else "model", "parts": [{"text": turn.text}]})
+    contents.append({"role": "user", "parts": [{"text": req.prompt}]})
+
+    tools_decl = [
+        {
+            "functionDeclarations": [
+                {
+                    "name": "simulate_procurement_scenario",
+                    "description": "Runs the procurement optimizer and returns supplier allocations, landed costs, lead times, and savings.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "demand": {"type": "INTEGER"},
+                            "shock_country": {"type": "STRING"},
+                            "shock_tariff": {"type": "NUMBER"},
+                            "max_share_pct": {"type": "NUMBER"},
+                            "speed_weight": {"type": "NUMBER"},
+                        },
+                    },
+                }
+            ]
+        },
+        {"google_search": {}},
+    ]
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={urllib.parse.quote(api_key)}"
     captured_action = {}
-    tools_invoked = []
 
-    def simulate_procurement_scenario(
-        demand: int = 15000,
-        shock_country: str = "China",
-        shock_tariff: float = 15.0,
-        max_share_pct: float = 60.0,
-        speed_weight: float = 0.20,
-    ) -> dict:
-        """Runs the Linear Programming solver with updated parameters and returns exact supplier allocations, landed costs, lead times, and savings."""
-        tools_invoked.append("simulate_procurement_scenario")
-        captured_action["demand"] = int(demand)
-        captured_action["shock_country"] = shock_country
-        captured_action["shock_tariff"] = float(shock_tariff)
-        captured_action["max_share_pct"] = float(max_share_pct)
-        captured_action["speed_weight"] = int(round(float(speed_weight) * 100))
-
-        opt_req = OptimizeRequest(
-            demand=int(demand),
-            shock_country=shock_country,
-            shock_tariff=float(shock_tariff),
-            max_share_pct=float(max_share_pct),
-            speed_weight=float(speed_weight),
-        )
-        return run_optimization(opt_req)
+    def call_gemini(msg_contents):
+        body = json.dumps({
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": msg_contents,
+            "tools": tools_decl,
+            "generationConfig": {"temperature": 0.2},
+        }).encode("utf-8")
+        r = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(r, timeout=12) as resp:
+            return json.loads(resp.read().decode("utf-8"))
 
     try:
-        client = genai.Client(api_key=api_key)
+        res_json = call_gemini(contents)
+        cand = res_json.get("candidates", [{}])[0]
+        parts = cand.get("content", {}).get("parts", [])
+        fn_call = next((p["functionCall"] for p in parts if "functionCall" in p), None)
 
-        system_prompt = (
-            "You are Tariff-Ultra AI, a helpful procurement assistant for a busy business owner. "
-            "Speak in simple, everyday plain English—NEVER use complex legal or math jargon (avoid terms like 'MFN', 'CIF stacking', 'HiGHS LP', or 'derivative customs valuation' unless the user specifically asks).\n\n"
-            "1) Whenever the user asks 'what if', proposes a tariff hike, changes order size, or asks to speed up delivery, CALL `simulate_procurement_scenario` first so your numbers are exact.\n"
-            "2) Use Google Search grounding when asked about current tariff news or trade policies.\n\n"
-            "Format EVERY reply strictly like this:\n"
-            "Bottom Line: One short sentence explaining the result in plain English.\n\n"
-            "• Top Factory: Which country/supplier gets the biggest share and its per-unit cost.\n"
-            "• Money Saved: Exact dollars saved compared to not adjusting the order.\n"
-            "• Delivery Time: Weighted average shipping days.\n\n"
-            "Next Step: One simple, actionable suggestion the user can try next.\n\n"
-            f"CURRENT ORDER STATE:\n{json.dumps(req.current_state)}\n"
-        )
+        if fn_call and fn_call.get("name") == "simulate_procurement_scenario":
+            args = fn_call.get("args", {})
+            demand = int(args.get("demand", cur_demand))
+            shock_country = args.get("shock_country", cur_country)
+            shock_tariff = float(args.get("shock_tariff", cur_tariff))
+            max_share_pct = float(args.get("max_share_pct", cur_cap))
+            speed_weight = float(args.get("speed_weight", cur_speed))
 
-        contents = []
-        for turn in (req.history or [])[-8:]:
-            role = "user" if turn.role == "user" else "model"
-            contents.append(types.Content(role=role, parts=[types.Part.from_text(text=turn.text)]))
-        contents.append(types.Content(role=role, parts=[types.Part.from_text(text=req.prompt)]))
+            captured_action = {
+                "demand": demand,
+                "shock_country": shock_country,
+                "shock_tariff": shock_tariff,
+                "max_share_pct": max_share_pct,
+                "speed_weight": int(round(speed_weight * 100)),
+            }
+            sim_out = run_optimization(OptimizeRequest(
+                demand=demand,
+                shock_country=shock_country,
+                shock_tariff=shock_tariff,
+                max_share_pct=max_share_pct,
+                speed_weight=speed_weight,
+            ))
+            contents.append({"role": "model", "parts": [{"functionCall": fn_call}]})
+            contents.append({"role": "user", "parts": [{"functionResponse": {"name": "simulate_procurement_scenario", "response": sim_out}}]})
+            res_json = call_gemini(contents)
+            cand = res_json.get("candidates", [{}])[0]
+            parts = cand.get("content", {}).get("parts", [])
 
-        config = types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            tools=[
-                simulate_procurement_scenario,
-                {"google_search": {}},
-            ],
-            temperature=0.2,
-        )
-
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=contents,
-            config=config,
-        )
-
-        if response.candidates and response.candidates[0].grounding_metadata:
-            gm = response.candidates[0].grounding_metadata
-            if getattr(gm, "web_search_queries", None):
-                tools_invoked.append("google_search")
-
-        return {
-            "reply": response.text or "Bottom Line: Order updated.",
-            "action": captured_action if captured_action else None,
-            "tools_used": list(dict.fromkeys(tools_invoked)),
-        }
+        reply_text = "".join(p.get("text", "") for p in parts).strip()
+        if not reply_text:
+            return None
+        return {"reply": reply_text, "action": captured_action or None, "tools_used": ["gemini_rest"]}
     except Exception:
         return None
 
@@ -475,7 +530,7 @@ async def api_optimize(req: OptimizeRequest):
 @app.post("/api/ai-advisor")
 async def api_ai_advisor(req: AIQueryRequest):
     kb = sync_daily_cloud_tariff_knowledge(force=False)
-    agent_res = run_agentic_gemini_copilot(req, kb)
+    agent_res = run_lightweight_gemini_rest(req)
     if agent_res is not None:
         return JSONResponse(agent_res)
     return JSONResponse(local_smart_tariff_ai(req.prompt, req.current_state, kb))
@@ -698,7 +753,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="panel overflow-hidden">
           <div class="px-4 py-3 border-b border-[#13202c] flex items-center justify-between">
             <span class="text-xs font-bold uppercase tracking-wider text-slate-300">Optimized Purchase Order Schedule</span>
-            <span class="text-[11px] text-emerald-400 mono">HiGHS Global Optimum</span>
+            <span class="text-[11px] text-emerald-400 mono">Zero-Bloat Optimum</span>
           </div>
           <div class="overflow-x-auto">
             <table class="w-full text-left border-collapse text-xs">
@@ -744,12 +799,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div class="panel p-4 space-y-3">
           <div class="flex items-center justify-between flex-wrap gap-2">
             <div>
-              <h2 class="text-sm font-bold text-white">Tariff-Ultra AI Co-Pilot (Clear, Jargon-Free Answers)</h2>
-              <p class="text-xs text-slate-400">Ask any "what-if" question in plain English—the AI updates your order and shows you the exact savings in 3 simple points</p>
+              <h2 class="text-sm font-bold text-white">Tariff-Ultra AI Co-Pilot (Intent-Aware Plain English)</h2>
+              <p class="text-xs text-slate-400">Tell the AI your goal (faster delivery, lower risk, or tariff shock)—it remembers your settings and updates your order automatically</p>
             </div>
             <div class="flex items-center gap-2">
               <button type="button" data-action="clear-chat" class="sink-btn px-2.5 py-1 rounded-lg bg-[#0d151e] border border-[#1d2e3f] text-[11px] text-slate-300">Clear Chat</button>
-              <span class="px-2.5 py-1 rounded-full bg-purple-500/15 border border-purple-500/30 text-purple-300 text-[11px] font-bold">Plain-English Mode</span>
+              <span class="px-2.5 py-1 rounded-full bg-purple-500/15 border border-purple-500/30 text-purple-300 text-[11px] font-bold">Intent-Aware AI</span>
             </div>
           </div>
 
@@ -757,23 +812,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button type="button" data-ai-prompt="What if China tariffs jump by 45% and I need 22,000 units?" class="sink-btn px-3 py-1.5 rounded-lg bg-[#0b131c] border border-[#1b2c3d] text-xs text-slate-200">
               "What if China tariffs jump 45%?"
             </button>
-            <button type="button" data-ai-prompt="Now limit every factory to 40% max share" class="sink-btn px-3 py-1.5 rounded-lg bg-[#0b131c] border border-[#1b2c3d] text-xs text-slate-200">
-              "Limit every factory to 40%"
+            <button type="button" data-ai-prompt="I need faster delivery for this order—shift toward shorter shipping routes." class="sink-btn px-3 py-1.5 rounded-lg bg-[#0b131c] border border-[#1b2c3d] text-xs text-slate-200">
+              "I need faster delivery"
             </button>
-            <button type="button" data-ai-prompt="How can Mexico save me import taxes and shipping time?" class="sink-btn px-3 py-1.5 rounded-lg bg-[#0b131c] border border-[#1b2c3d] text-xs text-slate-200">
-              "How does Mexico save tax & time?"
+            <button type="button" data-ai-prompt="Reduce single-country risk so we don't rely too much on one factory." class="sink-btn px-3 py-1.5 rounded-lg bg-[#0b131c] border border-[#1b2c3d] text-xs text-slate-200">
+              "Reduce single-country risk"
             </button>
           </div>
 
           <div id="ai-chat-log" class="h-72 overflow-y-auto p-3 rounded-xl bg-[#030609] border border-[#13202c] space-y-2.5 text-xs">
             <div class="p-3 rounded-lg bg-emerald-950/25 border border-emerald-500/30 text-emerald-100 space-y-1">
               <div class="font-bold text-emerald-400">Tariff-Ultra AI</div>
-              <div>Ask me any question in plain English—for example, <em>"What if China tariffs rise 40%?"</em> or <em>"How do I get faster delivery?"</em> I will run the numbers and explain the result clearly.</div>
+              <div>Tell me what matters most for this order—such as <em>"I need faster delivery"</em>, <em>"reduce risk from one country"</em>, or <em>"what if China tariffs rise 40%?"</em></div>
             </div>
           </div>
 
           <div class="flex gap-2">
-            <input id="ai-input" type="text" placeholder="Type a plain-English question (e.g., What if India tariff rises 30%?)..." class="flex-1 px-3.5 py-2.5 rounded-xl bg-[#030609] border border-[#1a2938] text-white text-xs focus:border-emerald-500 outline-none" />
+            <input id="ai-input" type="text" placeholder="Tell me your goal (e.g., I need faster shipping, or What if India tariff rises 30%?)..." class="flex-1 px-3.5 py-2.5 rounded-xl bg-[#030609] border border-[#1a2938] text-white text-xs focus:border-emerald-500 outline-none" />
             <button type="button" data-action="ai-send" class="sink-btn px-4 py-2.5 rounded-xl bg-emerald-500 text-black font-bold text-xs">
               Send
             </button>
@@ -1042,14 +1097,27 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const log = document.getElementById('ai-chat-log');
       log.innerHTML += `<div class="p-2.5 rounded-lg bg-[#0d1722] border border-[#1d2e3f] text-slate-200"><strong>You:</strong> ${promptText}</div>`;
       const thinkingId = 'thinking-' + Date.now();
-      log.innerHTML += `<div id="${thinkingId}" class="p-2 rounded-lg text-slate-400 italic">Running numbers...</div>`;
+      log.innerHTML += `<div id="${thinkingId}" class="p-2 rounded-lg text-slate-400 italic">Understanding your goal & running numbers...</div>`;
       log.scrollTop = log.scrollHeight;
       document.getElementById('ai-input').value = '';
 
       try {
         const res = await fetch('/api/ai-advisor', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt: promptText, current_state: lastResult || {}, history: chatHistory })
+          body: JSON.stringify({
+            prompt: promptText,
+            current_state: {
+              ...(lastResult || {}),
+              active_controls: {
+                demand: parseInt(document.getElementById('inp-demand').value, 10) || 15000,
+                shock_country: document.getElementById('sel-country').value,
+                shock_tariff: parseFloat(document.getElementById('rng-tariff').value),
+                max_share_pct: parseFloat(document.getElementById('rng-cap').value),
+                speed_weight: parseFloat(document.getElementById('rng-speed').value) / 100
+              }
+            },
+            history: chatHistory
+          })
         });
         document.getElementById(thinkingId)?.remove();
 
@@ -1057,6 +1125,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           const data = await res.json();
           chatHistory.push({ role: 'user', text: promptText });
           chatHistory.push({ role: 'model', text: data.reply });
+          if (chatHistory.length > 10) chatHistory = chatHistory.slice(-10);
 
           if (data.action) {
             if (data.action.demand) document.getElementById('inp-demand').value = data.action.demand;
